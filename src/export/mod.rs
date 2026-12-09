@@ -13,6 +13,7 @@ use replay::{Replay, Spatial};
 use std::{
     collections::BTreeSet,
     path::Path,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -91,6 +92,27 @@ impl ExportPlan {
 pub struct ExportReport {
     pub plan: ExportPlan,
     pub warnings: Vec<String>,
+}
+
+/// A handle used to request cancellation from another thread.
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            return Err("Export cancelled".into());
+        }
+        Ok(())
+    }
 }
 
 struct Prepared {
@@ -194,7 +216,7 @@ fn dimensions(w: u32, h: u32) -> Result<(), String> {
     }
     Ok(())
 }
-fn scan(session: &mut Session, skip_provisional: bool) -> Result<Scan, String> {
+fn scan(session: &mut Session, skip_provisional: bool, cancel: &Cancellation) -> Result<Scan, String> {
     let (mut w, mut h) = (
         session.manifest.initial_width,
         session.manifest.initial_height,
@@ -212,6 +234,7 @@ fn scan(session: &mut Session, skip_provisional: bool) -> Result<Scan, String> {
     let mut transformed = false;
     session.seek(0)?;
     loop {
+        cancel.check()?;
         let offset = session.position()?;
         let Some(events) = session.next_batch()? else {
             break;
@@ -307,8 +330,8 @@ fn frames_to_ms(frames: u64, fps: u32) -> u64 {
     ((u128::from(frames) * 1000 + u128::from(fps) / 2) / u128::from(fps)) as u64
 }
 
-fn prepare(session: &mut Session, options: &Options) -> Result<Prepared, String> {
-    let scan = scan(session, options.skip_provisional)?;
+fn prepare(session: &mut Session, options: &Options, cancel: &Cancellation) -> Result<Prepared, String> {
+    let scan = scan(session, options.skip_provisional, cancel)?;
     if scan.states.is_empty() {
         return Err(
             "session has no visual states after filtering; try including provisional states".into(),
@@ -358,22 +381,26 @@ fn prepare(session: &mut Session, options: &Options) -> Result<Prepared, String>
 }
 
 pub fn plan(session: &mut Session, options: &Options) -> Result<ExportPlan, String> {
-    Ok(prepare(session, options)?.plan)
+    Ok(prepare(session, options, &Cancellation::default())?.plan)
 }
 
-fn apply_batch(replay: &mut Replay, events: &[Event], session: &mut Session) -> Result<(), String> {
+fn apply_batch(replay: &mut Replay, events: &[Event], session: &mut Session, cancel: &Cancellation) -> Result<(), String> {
     for event in events {
-        replay.apply(event, &mut |id| session.load_blob(id))?;
+        cancel.check()?;
+        replay.apply(event, &mut |id| {
+            cancel.check()?;
+            session.load_blob(id)
+        })?;
     }
     Ok(())
 }
-fn final_replay(session: &mut Session, scan: &Scan) -> Result<Replay, String> {
+fn final_replay(session: &mut Session, scan: &Scan, cancel: &Cancellation) -> Result<Replay, String> {
     let mut replay;
     if let Some((offset, index, width, height)) = scan.checkpoint {
         session.seek(offset)?;
         replay = Replay::new(width, height)?;
         let events = session.next_batch()?.ok_or("missing final checkpoint")?;
-        apply_batch(&mut replay, &events[index..], session)?;
+        apply_batch(&mut replay, &events[index..], session, cancel)?;
     } else {
         session.seek(0)?;
         replay = Replay::new(
@@ -382,7 +409,7 @@ fn final_replay(session: &mut Session, scan: &Scan) -> Result<Replay, String> {
         )?;
     }
     while let Some(events) = session.next_batch()? {
-        apply_batch(&mut replay, &events, session)?;
+        apply_batch(&mut replay, &events, session, cancel)?;
     }
     Ok(replay)
 }
@@ -390,14 +417,14 @@ fn final_replay(session: &mut Session, scan: &Scan) -> Result<Replay, String> {
 /// Replay the final visual state of a session. Intended for embedders that need
 /// a final thumbnail without invoking the video exporter.
 pub fn replay_final(session: &mut Session) -> Result<replay::Replay, String> {
-    let scan = scan(session, false)?;
-    final_replay(session, &scan)
+    let cancel = Cancellation::default();
+    let scan = scan(session, false, &cancel)?;
+    final_replay(session, &scan, &cancel)
 }
 
 pub fn dump_final(dir: &Path, output: &Path) -> Result<(), String> {
     let mut session = Session::open(dir)?;
-    let scan = scan(&mut session, false)?;
-    let replay = final_replay(&mut session, &scan)?;
+    let replay = replay_final(&mut session)?;
     crate::image::write_png(output, replay.width, replay.height, &replay.rgb)?;
     Ok(())
 }
@@ -412,8 +439,35 @@ pub fn run_with_progress(
     dir: &Path,
     output: &Path,
     options: Options,
+    progress: impl FnMut(u64, u64),
+) -> Result<ExportReport, String> {
+    run_inner(dir, output, options, &Cancellation::default(), progress)
+}
+
+/// Export while reporting progress. Returns `Ok(None)` after a cancelled
+/// export has shut down its encoder and cleaned up its temporary output.
+pub fn run_cancellable(
+    dir: &Path,
+    output: &Path,
+    options: Options,
+    cancel: &Cancellation,
+    progress: impl FnMut(u64, u64),
+) -> Result<Option<ExportReport>, String> {
+    match run_inner(dir, output, options, cancel, progress) {
+        Ok(report) => Ok(Some(report)),
+        Err(_) if cancel.is_cancelled() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn run_inner(
+    dir: &Path,
+    output: &Path,
+    options: Options,
+    cancel: &Cancellation,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<ExportReport, String> {
+    cancel.check()?;
     if !output
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
@@ -426,10 +480,10 @@ pub fn run_with_progress(
             output.display()
         ));
     }
-    let mut session = Session::open(dir)?;
-    let prepared = prepare(&mut session, &options)?;
+    let mut session = Session::open_with_check(dir, || cancel.check())?;
+    let prepared = prepare(&mut session, &options, cancel)?;
     let warnings = session.warnings.clone();
-    let encoder = ffmpeg::select_encoder(options.encoder)?;
+    let encoder = ffmpeg::select_encoder(options.encoder, cancel)?;
     let Prepared {
         plan,
         scan: scanned,
@@ -448,8 +502,9 @@ pub fn run_with_progress(
         encoder,
         options.quality,
         options.overwrite,
+        cancel,
     )?;
-    render_frames(&mut session, &scanned, &schedule, &spatial, |pixels| {
+    render_frames(&mut session, &scanned, &schedule, &spatial, cancel, |pixels| {
         writer.write_frame(pixels)?;
         completed += 1;
         if last_progress.elapsed() >= Duration::from_millis(100) || completed == total {
@@ -458,7 +513,7 @@ pub fn run_with_progress(
         }
         Ok(())
     })?;
-    writer.finish()?;
+    writer.finish(cancel)?;
     Ok(ExportReport { plan, warnings })
 }
 
@@ -469,10 +524,11 @@ fn render_frames(
     scanned: &Scan,
     schedule: &FrameSchedule,
     spatial: &Spatial,
+    cancel: &Cancellation,
     mut emit: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut final_frame = if schedule.preview_frames() > 0 {
-        let final_state = final_replay(session, scanned)?;
+        let final_state = final_replay(session, scanned, cancel)?;
         Some(spatial.render(&final_state.rgb, final_state.width, final_state.height)?)
     } else {
         None
@@ -487,6 +543,7 @@ fn render_frames(
     let mut cached = None;
     let mut blended = Vec::new();
     for target in schedule.frames() {
+        cancel.check()?;
         let batch = match target {
             Target::State(batch) | Target::Crossfade { first: batch, .. } => Some(batch),
             Target::Final => None,
@@ -497,7 +554,7 @@ fn render_frames(
                     let events = session
                         .next_batch()?
                         .ok_or("session ended unexpectedly during replay")?;
-                    apply_batch(&mut replay, &events, session)?;
+                    apply_batch(&mut replay, &events, session, cancel)?;
                     next_batch += 1;
                 }
                 cached = Some(spatial.render(&replay.rgb, replay.width, replay.height)?);
@@ -506,7 +563,7 @@ fn render_frames(
         }
         if target == Target::Final && final_frame.is_none() {
             while let Some(events) = session.next_batch()? {
-                apply_batch(&mut replay, &events, session)?;
+                apply_batch(&mut replay, &events, session, cancel)?;
             }
             final_frame = Some(spatial.render(&replay.rgb, replay.width, replay.height)?);
         }

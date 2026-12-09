@@ -1,3 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["crates/sai2-reader"]
+default-members = [".", "crates/sai2-reader"]
+
 [package]
 name = "timelapse4sai2"
 version = "0.1.0"
@@ -23,7 +28,7 @@ eframe = { version = "0.33", optional = true, default-features = false, features
 fontdb = { version = "0.23", optional = true }
 rfd = { version = "0.15", optional = true, features = ["common-controls-v6"] }
 open = { version = "5", optional = true }
-md5 = "0.7"
+sai2-reader = { version = "0.1.0", path = "crates/sai2-reader" }
 png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,8 +44,6 @@ winit = { version = "0.30", optional = true, default-features = false, features 
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Diagnostics_Debug",
     "Win32_System_Threading",
     "Win32_System_Console",
     "Win32_UI_Input_KeyboardAndMouse",

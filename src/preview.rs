@@ -123,9 +123,9 @@ fn ceil_div(n: u64, d: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sai::{
-        builds::preview_2026_07_02b::PROFILE,
-        reader::tests::{BASE, fixture},
+    use crate::{
+        sai::builds::preview_2026_07_02b::PROFILE,
+        test_fixture::{BASE, fixture},
     };
 
     #[test]

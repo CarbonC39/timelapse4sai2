@@ -536,6 +536,14 @@ pub struct Session {
 }
 impl Session {
     pub fn open(dir: &Path) -> Result<Self, String> {
+        Self::open_with_check(dir, || Ok(()))
+    }
+
+    pub(crate) fn open_with_check(
+        dir: &Path,
+        mut check: impl FnMut() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        check()?;
         let lock = File::open(dir.join("session.lock")).map_err(err)?;
         if lock.try_lock_shared().is_err() {
             return Err("session is open by a recorder; stop recording before exporting".into());
@@ -552,6 +560,7 @@ impl Session {
         let mut blobs = File::open(dir.join("blobs.bin")).map_err(err)?;
         let mut index = HashMap::new();
         loop {
+            check()?;
             let offset = blobs.stream_position().map_err(err)?;
             let Some(data) = next(&mut blobs)? else { break };
             let blob: Blob = bincode::deserialize(&data).map_err(err)?;
@@ -562,6 +571,7 @@ impl Session {
         let mut timeline = File::open(dir.join("timeline.bin")).map_err(err)?;
         let (mut current_width, mut current_height) = (manifest.initial_width, manifest.initial_height);
         while let Some(data) = next(&mut timeline)? {
+            check()?;
             let events: Vec<Event> = bincode::deserialize(&data).map_err(err)?;
             for event in events {
                 match event {

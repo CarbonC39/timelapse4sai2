@@ -1,0 +1,22 @@
+[package]
+name = "sai2-reader"
+version = "0.1.0"
+description = "Read composited canvases from a running PaintTool SAI 2 process"
+license = "GPL-3.0-only"
+repository = "https://github.com/CarbonC39/timelapse4sai2"
+edition = "2024"
+rust-version = "1.89"
+
+[dependencies]
+md5 = "0.7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }

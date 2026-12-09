@@ -113,18 +113,18 @@ fn scan_filters_states_but_replay_keeps_skipped_provisional_delta() {
     fixture.session();
     let mut session = Session::open(fixture.path()).unwrap();
 
-    let all = scan(&mut session, false).unwrap();
+    let all = scan(&mut session, false, &Cancellation::default()).unwrap();
     assert_eq!(all.states, vec![0, 1, 2, 3, 4]);
     assert_eq!((all.max_width, all.max_height), (512, 1));
 
-    let stable_only = scan(&mut session, true).unwrap();
+    let stable_only = scan(&mut session, true, &Cancellation::default()).unwrap();
     assert_eq!(stable_only.states, vec![0, 2, 3]);
 
     let mut replay = Replay::new(257, 1).unwrap();
     session.seek(0).unwrap();
     for _ in 0..=stable_only.states[1] {
         let events = session.next_batch().unwrap().unwrap();
-        apply_batch(&mut replay, &events, &mut session).unwrap();
+        apply_batch(&mut replay, &events, &mut session, &Cancellation::default()).unwrap();
     }
     assert_eq!((replay.width, replay.height), (257, 1));
     // Stable batch 2 only changes tile 1; its tile 0 must inherit batch 1's
@@ -138,16 +138,16 @@ fn checkpoint_seek_final_replay_matches_full_sequential_replay() {
     let fixture = Fixture::new();
     fixture.session();
     let mut session = Session::open(fixture.path()).unwrap();
-    let scanned = scan(&mut session, false).unwrap();
+    let scanned = scan(&mut session, false, &Cancellation::default()).unwrap();
 
-    let from_checkpoint = final_replay(&mut session, &scanned).unwrap();
+    let from_checkpoint = final_replay(&mut session, &scanned, &Cancellation::default()).unwrap();
     assert_eq!((from_checkpoint.width, from_checkpoint.height), (512, 1));
     assert_eq!(&from_checkpoint.rgb[0..3], &[210, 200, 190]);
 
     session.seek(0).unwrap();
     let mut sequential = Replay::new(257, 1).unwrap();
     while let Some(events) = session.next_batch().unwrap() {
-        apply_batch(&mut sequential, &events, &mut session).unwrap();
+        apply_batch(&mut sequential, &events, &mut session, &Cancellation::default()).unwrap();
     }
     assert_eq!(from_checkpoint.width, sequential.width);
     assert_eq!(from_checkpoint.height, sequential.height);
@@ -193,7 +193,7 @@ fn public_plan_reports_filtered_captures_exact_timing_and_dimensions() {
         preview_end: 0.05,
         ..Options::default()
     };
-    let prepared = super::prepare(&mut session, &options).unwrap();
+    let prepared = super::prepare(&mut session, &options, &Cancellation::default()).unwrap();
     assert_eq!(
         prepared.schedule.frames().count() as u64,
         prepared.plan.output_video_frames
@@ -241,9 +241,9 @@ fn render_crossfade_blends_final_into_first_drawing_and_holds_final() {
         hold_end: 0.1,
         ..Options::default()
     };
-    let prepared = super::prepare(&mut session, &options).unwrap();
+    let prepared = super::prepare(&mut session, &options, &Cancellation::default()).unwrap();
 
-    let final_replay = final_replay(&mut session, &prepared.scan).unwrap();
+    let final_replay = final_replay(&mut session, &prepared.scan, &Cancellation::default()).unwrap();
     let final_pixels = prepared
         .spatial
         .render(&final_replay.rgb, final_replay.width, final_replay.height)
@@ -258,7 +258,7 @@ fn render_crossfade_blends_final_into_first_drawing_and_holds_final() {
     )
     .unwrap();
     let first_batch = session.next_batch().unwrap().unwrap();
-    apply_batch(&mut first_replay, &first_batch, &mut session).unwrap();
+    apply_batch(&mut first_replay, &first_batch, &mut session, &Cancellation::default()).unwrap();
     let first_pixels = prepared
         .spatial
         .render(&first_replay.rgb, first_replay.width, first_replay.height)
@@ -271,6 +271,7 @@ fn render_crossfade_blends_final_into_first_drawing_and_holds_final() {
         &prepared.scan,
         &prepared.schedule,
         &prepared.spatial,
+        &Cancellation::default(),
         |pixels| {
             frames.push(pixels.to_vec());
             Ok(())

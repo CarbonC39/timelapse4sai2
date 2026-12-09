@@ -1,9 +1,15 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use super::Cancellation;
 
 const STDERR_LIMIT: usize = 64 * 1024;
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -65,8 +71,9 @@ pub fn max_dimension(encoder: Encoder) -> u32 {
     }
 }
 
-fn probe_encoder(name: &str) -> Result<(), String> {
-    let result = Command::new("ffmpeg")
+fn probe_encoder(name: &str, cancel: &Cancellation) -> Result<(), String> {
+    let mut command = Command::new("ffmpeg");
+    command
         .args([
             "-hide_banner",
             "-loglevel",
@@ -84,24 +91,22 @@ fn probe_encoder(name: &str) -> Result<(), String> {
             "null",
             "-",
         ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("could not run ffmpeg: {e}"))?;
-    if result.status.success() {
+        .stdin(Stdio::null());
+    let (process, _) = FfmpegProcess::start(&mut command, cancel)?;
+    let (status, stderr) = process.wait()?;
+    cancel.check()?;
+    if status.success() {
         Ok(())
     } else {
-        let detail = String::from_utf8_lossy(&result.stderr);
         Err(format!(
             "ffmpeg encoder {name} initialization failed: {}",
-            detail.trim()
+            String::from_utf8_lossy(&stderr).trim()
         ))
     }
 }
 
-pub fn select_encoder(request: Encoder) -> Result<Encoder, String> {
-    select_encoder_with(request, probe_encoder)
+pub fn select_encoder(request: Encoder, cancel: &Cancellation) -> Result<Encoder, String> {
+    select_encoder_with(request, |name| probe_encoder(name, cancel))
 }
 
 fn select_encoder_with<F>(request: Encoder, mut probe: F) -> Result<Encoder, String>
@@ -182,10 +187,94 @@ fn drain_stderr(mut reader: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
     })
 }
 
-pub struct VideoWriter {
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
+struct FfmpegProcess {
+    stop: Arc<AtomicBool>,
+    waiter: Option<JoinHandle<io::Result<ExitStatus>>>,
     stderr: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl FfmpegProcess {
+    fn start(
+        command: &mut Command,
+        cancel: &Cancellation,
+    ) -> Result<(Self, Option<ChildStdin>), String> {
+        cancel.check()?;
+        let mut child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not start ffmpeg: {e}"))?;
+        let stdin = child.stdin.take();
+        let stderr = child.stderr.take().map(drain_stderr);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let cancel = cancel.clone();
+        // Own the child on a separate thread so cancellation can break a
+        // blocked write to stdin and interrupt FFmpeg's final flush.
+        let waiter = thread::spawn(move || loop {
+            if stop_worker.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                let _ = child.kill();
+                return child.wait();
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => thread::park_timeout(Duration::from_millis(20)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        });
+        Ok((
+            Self {
+                stop,
+                waiter: Some(waiter),
+                stderr,
+            },
+            stdin,
+        ))
+    }
+
+    fn terminate(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(waiter) = &self.waiter {
+            waiter.thread().unpark();
+        }
+    }
+
+    fn wait(mut self) -> Result<(ExitStatus, Vec<u8>), String> {
+        let status = self
+            .waiter
+            .take()
+            .expect("ffmpeg process monitor")
+            .join()
+            .map_err(|_| "ffmpeg process monitor panicked")?
+            .map_err(|e| format!("waiting for ffmpeg failed: {e}"))?;
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|worker| worker.join().ok())
+            .unwrap_or_default();
+        Ok((status, stderr))
+    }
+}
+
+impl Drop for FfmpegProcess {
+    fn drop(&mut self) {
+        self.terminate();
+        if let Some(waiter) = self.waiter.take() {
+            let _ = waiter.join();
+        }
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join();
+        }
+    }
+}
+
+pub struct VideoWriter {
+    process: Option<FfmpegProcess>,
+    stdin: Option<ChildStdin>,
     temp_path: PathBuf,
     output: PathBuf,
     overwrite: bool,
@@ -201,6 +290,7 @@ impl VideoWriter {
         encoder: Encoder,
         quality: Quality,
         overwrite: bool,
+        cancel: &Cancellation,
     ) -> Result<Self, String> {
         if width == 0 || height == 0 || fps == 0 {
             return Err("video width, height, and fps must be nonzero".into());
@@ -277,30 +367,22 @@ impl VideoWriter {
             "mp4",
         ])
         .arg(&temp_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(format!("could not start ffmpeg: {e}"));
-            }
-        };
-        let stdin = match child.stdin.take() {
-            Some(s) => s,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
+        .stdin(Stdio::piped());
+        let (process, stdin) = match FfmpegProcess::start(&mut cmd, cancel) {
+            Ok((process, Some(stdin))) => (process, stdin),
+            Ok((process, None)) => {
+                drop(process);
                 let _ = fs::remove_file(&temp_path);
                 return Err("ffmpeg stdin unavailable".into());
             }
+            Err(error) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(error);
+            }
         };
-        let stderr = child.stderr.take().map(drain_stderr);
         Ok(Self {
-            child: Some(child),
+            process: Some(process),
             stdin: Some(stdin),
-            stderr,
             temp_path,
             output: output.to_path_buf(),
             overwrite,
@@ -309,7 +391,7 @@ impl VideoWriter {
     }
 
     pub fn write_frame(&mut self, rgb: &[u8]) -> Result<(), String> {
-        if self.child.is_none() {
+        if self.process.is_none() {
             return Err("video writer is finished".into());
         }
         if rgb.len() != self.frame_len {
@@ -325,41 +407,25 @@ impl VideoWriter {
             self.frame_len,
         ) {
             self.stdin.take();
-            let status = if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                child.wait().ok()
-            } else {
-                None
-            };
-            let stderr = self
-                .stderr
-                .take()
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
+            let process = self.process.take().ok_or("video writer is finished")?;
+            process.terminate();
+            let (status, stderr) = process.wait()?;
             return Err(format!(
-                "writing frame to ffmpeg failed: {error}; status: {}; {}",
-                status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
+                "writing frame to ffmpeg failed: {error}; status: {status}; {}",
                 String::from_utf8_lossy(&stderr).trim()
             ));
         }
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<(), String> {
+    pub fn finish(mut self, cancel: &Cancellation) -> Result<(), String> {
         self.stdin.take();
-        let status = self
-            .child
+        let (status, stderr) = self
+            .process
             .take()
             .ok_or("video writer is finished")?
-            .wait()
-            .map_err(|e| format!("waiting for ffmpeg failed: {e}"))?;
-        let stderr = self
-            .stderr
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+            .wait()?;
+        cancel.check()?;
         if !status.success() {
             let _ = fs::remove_file(&self.temp_path);
             return Err(format!(
@@ -396,13 +462,7 @@ fn write_frame_to(writer: &mut impl Write, rgb: &[u8], expected: usize) -> io::R
 impl Drop for VideoWriter {
     fn drop(&mut self) {
         self.stdin.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(handle) = self.stderr.take() {
-            let _ = handle.join();
-        }
+        drop(self.process.take());
         let _ = fs::remove_file(&self.temp_path);
     }
 }
@@ -485,6 +545,28 @@ mod tests {
             Ok(Encoder::Nvenc)
         );
         assert_eq!(called, ["h264_nvenc"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancellation_interrupts_a_blocked_encoder_pipe() {
+        let cancel = Cancellation::default();
+        let (process, stdin) = FfmpegProcess::start(
+            Command::new("sleep").arg("2").stdin(Stdio::piped()),
+            &cancel,
+        )
+        .unwrap();
+        let mut stdin = stdin.unwrap();
+        let write = thread::spawn(move || stdin.write_all(&vec![0; 1024 * 1024]));
+        thread::sleep(Duration::from_millis(50));
+        assert!(!write.is_finished());
+        cancel.cancel();
+        let (status, _) = process.wait().unwrap();
+        assert!(!status.success());
+        assert_eq!(
+            write.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]

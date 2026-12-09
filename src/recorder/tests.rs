@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     recorder::storage::Event,
-    sai::{builds::preview_2026_07_02b::PROFILE, reader::Reader, reader::tests as fixture},
+    sai::{builds::preview_2026_07_02b::PROFILE, reader::Reader},
+    test_fixture as fixture,
 };
 use std::{fs, path::PathBuf, sync::mpsc};
 
@@ -754,4 +755,78 @@ fn both_profiles_share_capture_storage_and_offline_replay() {
         fs::remove_dir_all(path).unwrap();
     }
     assert_eq!(states[0], states[1]);
+}
+
+#[test]
+fn resumed_recording_rechecks_a_white_composite_and_keeps_persistent_white() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct WhiteFirstRead<'a> {
+        memory: &'a fixture::FakeMemory,
+        capture: AtomicUsize,
+    }
+    impl ProcessMemory for WhiteFirstRead<'_> {
+        fn read_into(&self, address: usize, dst: &mut [u8]) -> Result<(), String> {
+            if address == fixture::TILE0 {
+                self.capture.fetch_add(1, Ordering::Relaxed);
+            }
+            if matches!(address, fixture::TILE0 | fixture::TILE1)
+                && self.capture.load(Ordering::Relaxed) == 1
+            {
+                dst.fill(255);
+                return Ok(());
+            }
+            self.memory.read_into(address, dst)
+        }
+    }
+
+    let path = dir("resume-after-white");
+    let mut memory = fixture::fixture();
+    let config = Config {
+        no_input_watch: true,
+        ..Config::default()
+    };
+    let stop = AtomicBool::new(true);
+    let (reader, canvas) = fixture_reader(&memory);
+    record_cancellable(&reader, &canvas, &path, config.clone(), &stop, |_| {}).unwrap();
+
+    memory.put(fixture::TILE0, &[52]);
+    let memory_with_transient_white = WhiteFirstRead {
+        memory: &memory,
+        capture: AtomicUsize::new(0),
+    };
+    let reader = Reader {
+        memory: &memory_with_transient_white,
+        base: fixture::BASE,
+        profile: &PROFILE,
+        resolved_root_rva: None,
+        source_hash: None,
+    };
+    let metrics =
+        record_cancellable(&reader, &canvas, &path, config.clone(), &stop, |_| {}).unwrap();
+    assert_eq!(metrics.logical_frames, 1);
+    let mut session = storage::Session::open(&path).unwrap();
+    assert_eq!(session.summary().unwrap().captures, 2);
+    assert_eq!(
+        crate::export::replay_final(&mut session).unwrap().rgb[..3],
+        [10, 20, 52]
+    );
+    drop(session);
+
+    memory.put(fixture::TILE0, &vec![255; TILE_BYTES]);
+    memory.put(fixture::TILE1, &vec![255; TILE_BYTES]);
+    let (reader, _) = fixture_reader(&memory);
+    let metrics = record_cancellable(&reader, &canvas, &path, config, &stop, |_| {}).unwrap();
+    assert_eq!(metrics.logical_frames, 1);
+    let mut session = storage::Session::open(&path).unwrap();
+    assert_eq!(session.summary().unwrap().captures, 3);
+    assert!(
+        crate::export::replay_final(&mut session)
+            .unwrap()
+            .rgb
+            .iter()
+            .all(|v| *v == 255)
+    );
+    drop(session);
+    fs::remove_dir_all(path).unwrap();
 }

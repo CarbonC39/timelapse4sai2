@@ -5,7 +5,7 @@ use std::{
     io,
     mem::size_of,
     os::windows::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -29,12 +29,6 @@ use windows_sys::Win32::{
 };
 
 const PRIVILEGE_HINT: &str = "Could not open SAI2 process for memory reading. Try running timelapse4sai2 at the same privilege level as SAI2.";
-
-pub fn sync_directory(_path: &Path) -> io::Result<()> {
-    // Windows does not support opening a directory as a file for FlushFileBuffers.
-    // The manifest file is flushed before its rename, so there is no directory fsync equivalent here.
-    Ok(())
-}
 
 /// Owns exactly one valid Win32 handle, including snapshot handles.
 #[derive(Debug)]

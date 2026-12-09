@@ -14,11 +14,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use storage::{Manifest, Store};
 use xxhash_rust::xxh3::xxh3_128;
 pub const TILE_BYTES: usize = 256 * 256 * 4;
+const WHITE_ROW: [[u8; 4]; 256] = [[255, 255, 255, 0]; 256];
+const BLANK_RECHECK_DELAY: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum FrameKind {
     Stable,
@@ -123,6 +125,8 @@ pub struct CaptureState {
     width: u32,
     height: u32,
     hashes: Vec<u128>,
+    has_previous_frame: bool,
+    previous_frame_white: bool,
     recycled: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
 }
 fn send(tx: &SyncSender<Message>, m: Message) -> Result<(), String> {
@@ -143,6 +147,22 @@ impl CaptureState {
         tx: &SyncSender<Message>,
         metrics: &mut Metrics,
     ) -> Result<(), String> {
+        if !self.capture_candidate(reader, identity, kind, tx, metrics, false)? {
+            std::thread::sleep(BLANK_RECHECK_DELAY);
+            self.capture_candidate(reader, identity, kind, tx, metrics, true)?;
+        }
+        Ok(())
+    }
+
+    fn capture_candidate<M: ProcessMemory>(
+        &mut self,
+        reader: &Reader<M>,
+        identity: &Canvas,
+        kind: FrameKind,
+        tx: &SyncSender<Message>,
+        metrics: &mut Metrics,
+        blank_rechecked: bool,
+    ) -> Result<bool, String> {
         metrics.capture_candidates += 1;
         let canvas = reader
             .canvases()?
@@ -153,6 +173,7 @@ impl CaptureState {
         let resized = (self.width, self.height) != (canvas.width, canvas.height);
         let mut hashes = Vec::with_capacity(map.nx as usize * map.ny as usize);
         let mut tile = vec![0; TILE_BYTES];
+        let mut white = true;
         send(
             tx,
             Message::Begin(kind, timestamp(), canvas.width, canvas.height),
@@ -172,9 +193,11 @@ impl CaptureState {
                             row.fill(0);
                         } else {
                             row[valid_w * 4..].fill(0);
-                            for px in row[..valid_w * 4].chunks_exact_mut(4) {
+                            let pixels = &mut row[..valid_w * 4];
+                            for px in pixels.chunks_exact_mut(4) {
                                 px[3] = 0;
                             }
+                            white = white && pixels == &WHITE_ROW.as_flattened()[..valid_w * 4];
                         }
                     }
                     let hash = xxh3_128(&tile);
@@ -202,13 +225,26 @@ impl CaptureState {
             Ok(())
         })();
         match result {
+            Ok(())
+                if white
+                    && self.has_previous_frame
+                    && !self.previous_frame_white
+                    && !blank_rechecked =>
+            {
+                // SAI can temporarily return a white composite while its tile
+                // map is valid. Sample it again before committing the change.
+                send(tx, Message::Abort)?;
+                Ok(false)
+            }
             Ok(()) => {
                 send(tx, Message::End)?;
                 self.width = canvas.width;
                 self.height = canvas.height;
                 send(tx, Message::Metadata(canvas))?;
                 self.hashes = hashes;
-                Ok(())
+                self.has_previous_frame = true;
+                self.previous_frame_white = white;
+                Ok(true)
             }
             Err(e) => {
                 send(tx, Message::Abort)?;
@@ -343,6 +379,7 @@ fn record_inner<M: ProcessMemory>(
     let (tx, rx) = sync_channel(2);
     let (recycle_tx, recycle_rx) = sync_channel(4);
     store.start_recording()?;
+    let has_previous_frame = !store.state.tiles.is_empty();
     let worker = std::thread::spawn(move || -> Result<Metrics, String> {
         let mut store = store;
         let mut last_update = Instant::now();
@@ -393,6 +430,7 @@ fn record_inner<M: ProcessMemory>(
         0,
     );
     let mut capture = CaptureState {
+        has_previous_frame,
         recycled: Some(recycle_rx),
         ..CaptureState::default()
     };

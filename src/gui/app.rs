@@ -46,6 +46,8 @@ enum ExportState {
     Idle,
     Planning,
     Exporting,
+    Cancelling,
+    Cancelled,
     Finished,
     Error(String),
 }
@@ -64,7 +66,7 @@ enum Message {
     Stats(RecordingStats),
     RecordingStarted(PathBuf, LiveCanvasIdentity),
     Recorded(Result<Vec<String>, String>),
-    Exported(Result<Vec<String>, String>),
+    Exported(Result<Option<export::ExportReport>, String>),
     Path(Dialog, Option<PathBuf>),
     OpenError(Result<(), String>),
 }
@@ -96,6 +98,7 @@ pub struct App {
     stop: Arc<AtomicBool>,
     config: recorder::Config,
     exporting: ExportState,
+    export_cancel: export::Cancellation,
     options: Options,
     plan: Option<ExportPlan>,
     plan_revision: u64,
@@ -149,6 +152,7 @@ impl App {
             stop: Arc::new(AtomicBool::new(false)),
             config: recorder::Config::default(),
             exporting: ExportState::Idle,
+            export_cancel: export::Cancellation::default(),
             options: gui_options(),
             plan: None,
             plan_revision: 0,
@@ -180,7 +184,7 @@ impl App {
         )
     }
     fn export_busy(&self) -> bool {
-        self.exporting == ExportState::Exporting
+        matches!(self.exporting, ExportState::Exporting | ExportState::Cancelling)
     }
     fn export_priority(&self) -> bool {
         !self.recording_busy()
@@ -502,10 +506,18 @@ impl App {
         self.stop.store(true, Ordering::Relaxed);
         self.recording = RecordingState::Stopping;
     }
+    fn cancel_export(&mut self) {
+        if self.exporting == ExportState::Exporting {
+            self.export_cancel.cancel();
+            self.exporting = ExportState::Cancelling;
+        }
+    }
     fn export(&mut self, output: PathBuf) {
         self.export_warnings.clear();
         self.exporting = ExportState::Exporting;
         self.export_progress = (0, 0);
+        self.export_cancel = export::Cancellation::default();
+        let cancel = self.export_cancel.clone();
         let tx = self.tx.clone();
         let dir = PathBuf::from(&self.session_path);
         let mut options = clone_options(&self.options);
@@ -513,10 +525,9 @@ impl App {
         options.overwrite = true;
         self.launch(move || {
             Message::Exported(
-                export::run_with_progress(&dir, &output, options, move |done, total| {
+                export::run_cancellable(&dir, &output, options, &cancel, move |done, total| {
                     let _ = tx.send(Message::ExportProgress(done, total));
-                })
-                .map(|report| report.warnings),
+                }),
             )
         });
     }
@@ -634,10 +645,11 @@ impl App {
                 }
                 Message::Exported(result) => {
                     self.exporting = match result {
-                        Ok(warnings) => {
-                            self.export_warnings = warnings;
+                        Ok(Some(report)) => {
+                            self.export_warnings = report.warnings;
                             ExportState::Finished
                         }
+                        Ok(None) => ExportState::Cancelled,
                         Err(e) => ExportState::Error(e),
                     }
                 }
@@ -1065,35 +1077,23 @@ impl App {
             &[(Key::Duration, duration), (Key::Resolution, resolution)],
             self.settings.font_size,
         );
-        for warning in &self.export_warnings {
-            ui.colored_label(ui.visuals().warn_fg_color, warning);
-        }
-        match &self.exporting {
-            ExportState::Planning => {
-                ui.weak(i18n.tr(Key::Planning));
-            }
-            ExportState::Exporting => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(i18n.tr(Key::Exporting));
-                });
-                let (done, total) = self.export_progress;
-                if total > 0 {
-                    ui.add(egui::ProgressBar::new(done as f32 / total as f32).show_percentage());
-                }
-            }
-            ExportState::Finished => {
-                ui.label(i18n.tr(Key::ExportComplete))
-                    .on_hover_text(&self.output_path);
-            }
-            ExportState::Error(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            _ => (),
-        }
         ui.add_space(6.0);
         let mut advanced = self.export_advanced;
         action_row(ui, i18n, &mut advanced, |ui| {
+            if self.export_busy() {
+                if action_button(
+                    ui,
+                    Icon::Stop,
+                    i18n.tr(Key::CancelExport),
+                    self.exporting == ExportState::Exporting,
+                    ActionStyle::Stop,
+                )
+                .clicked()
+                {
+                    self.cancel_export();
+                }
+                return;
+            }
             let style = if self.export_priority() {
                 ActionStyle::Primary
             } else {
@@ -1112,6 +1112,39 @@ impl App {
             }
         });
         self.export_advanced = advanced;
+        for warning in &self.export_warnings {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+        }
+        match &self.exporting {
+            ExportState::Planning => {
+                ui.weak(i18n.tr(Key::Planning));
+            }
+            ExportState::Exporting | ExportState::Cancelling => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(i18n.tr(if self.exporting == ExportState::Cancelling {
+                        Key::CancellingExport
+                    } else {
+                        Key::Exporting
+                    }));
+                });
+                let (done, total) = self.export_progress;
+                if total > 0 {
+                    ui.add(egui::ProgressBar::new(done as f32 / total as f32).show_percentage());
+                }
+            }
+            ExportState::Cancelled => {
+                ui.label(i18n.tr(Key::ExportCancelled));
+            }
+            ExportState::Finished => {
+                ui.label(i18n.tr(Key::ExportComplete))
+                    .on_hover_text(&self.output_path);
+            }
+            ExportState::Error(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            _ => (),
+        }
         if advanced {
             let editable = !self.recording_busy() && !self.export_busy() && !self.dialog_open;
             advanced_panel(ui, |ui| {
@@ -1224,6 +1257,7 @@ impl eframe::App for App {
             if self.recording_busy() {
                 self.stop();
             }
+            self.cancel_export();
         }
         if self.closing && !self.recording_busy() && !self.export_busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1255,7 +1289,7 @@ impl eframe::App for App {
                                 self.request_preview();
                             }
                             section_break(ui);
-                            self.recording_ui(ui);
+                            ui.add_enabled_ui(!self.export_busy(), |ui| self.recording_ui(ui));
                             section_break(ui);
                             self.export_ui(ui);
                         });

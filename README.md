@@ -161,7 +161,10 @@ environment.systemPackages = [
 ];
 ```
 
-For development, use `nix-shell` and the Cargo commands above.
+For development, enter the shell with `nix-shell` or `nix develop --file shell.nix`
+and run the Cargo commands above. The shell puts build artifacts under
+`target/nix/<toolchain-key>` so a Nix toolchain upgrade gets a fresh Cargo cache.
+An explicit `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` overrides this path.
 
 ## Recording notes
 
@@ -184,3 +187,8 @@ The following projects and documentation informed the implementation and design:
 
 This project is licensed under the
 [GNU General Public License v3.0 only](LICENSE) (GPL-3.0-only).
+
+## Using the SAI 2 reader in another Rust project
+
+See [sai2-reader](crates/sai2-reader/README.md) for the standalone crate and a
+canvas-reading example.

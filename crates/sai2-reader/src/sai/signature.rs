@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn resolves_available_renovated_pe_samples() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         for (directory, expected_rva) in [
             // These two dates are derived from both signatures, not supplied ground truth.
             ("0813", 0x472380),

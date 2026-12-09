@@ -136,10 +136,6 @@ impl LinuxProcess {
     }
 }
 
-pub fn sync_directory(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.sync_all()
-}
-
 impl ProcessMemory for LinuxProcess {
     fn read_into(&self, address: usize, dst: &mut [u8]) -> Result<(), String> {
         if dst.is_empty() {
